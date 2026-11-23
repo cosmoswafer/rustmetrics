@@ -540,3 +540,187 @@ async fn llamacpp_passive_slot_fallback_and_metrics_recovery() {
             > 0.0
     );
 }
+
+// Upstream llama.cpp exposes no TTFT series on /metrics (verified against
+// master and b12359): per-request timings.prompt_ms is only visible to the
+// requesting client. A passive monitor therefore estimates TTFT from /slots
+// task transitions: first observation of a task with zero decoded tokens ->
+// first observation of a decoded token, at poll resolution.
+#[tokio::test]
+async fn llamacpp_passive_ttft_from_slot_transitions() {
+    use axum::routing::get;
+    use axum::Json;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    let task_id = Arc::new(AtomicI64::new(7));
+    let decoded = Arc::new(AtomicU64::new(0));
+    let slots_task = Arc::clone(&task_id);
+    let slots_decoded = Arc::clone(&decoded);
+    let app = axum::Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route(
+            "/props",
+            get(|| async { Json(serde_json::json!({"role": "instance"})) }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "mymodel"}]})) }),
+        )
+        .route(
+            "/slots",
+            get(move || {
+                let task = Arc::clone(&slots_task);
+                let decoded = Arc::clone(&slots_decoded);
+                async move {
+                    Json(serde_json::json!([{
+                        "id": 0,
+                        "n_ctx": 4096,
+                        "is_processing": true,
+                        "n_prompt_tokens": 100,
+                        "n_prompt_tokens_processed": 100,
+                        "id_task": task.load(Ordering::Relaxed),
+                        "next_token": [{"n_decoded": decoded.load(Ordering::Relaxed)}]
+                    }]))
+                }
+            }),
+        )
+        .route(
+            "/metrics",
+            get(|| async {
+                (
+                    axum::http::StatusCode::NOT_IMPLEMENTED,
+                    r#"{"error":{"message":"This server does not support metrics endpoint."}}"#,
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let collector = rustmetrics::llamacpp::collect::Collector::new(&base, None, 4, None);
+    let state = Arc::new(std::sync::Mutex::new(
+        rustmetrics::llamacpp::collect::State::new(base, 300.0, 0.1),
+    ));
+
+    // Task 7 prefilling: baseline only, no TTFT sample yet.
+    collector.poll(&state).await;
+    assert!(!state.lock().unwrap().series.contains_key("ttft_ms/mymodel"));
+
+    // First decoded token observed on the next poll -> one estimate.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    decoded.store(5, Ordering::Relaxed);
+    collector.poll(&state).await;
+    {
+        let g = state.lock().unwrap();
+        let ttft = g.series.get("ttft_ms/mymodel").unwrap();
+        assert_eq!(ttft.len(), 1);
+        let value = ttft.last().unwrap().v;
+        assert!((25.0..5000.0).contains(&value), "ttft {value}");
+    }
+
+    // Continued decoding of the same task adds nothing; a new task starts a
+    // fresh baseline and produces exactly one more estimate.
+    decoded.store(50, Ordering::Relaxed);
+    collector.poll(&state).await;
+    task_id.store(8, Ordering::Relaxed);
+    decoded.store(0, Ordering::Relaxed);
+    collector.poll(&state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    decoded.store(2, Ordering::Relaxed);
+    collector.poll(&state).await;
+
+    // A task first seen already decoding has no observable start.
+    task_id.store(9, Ordering::Relaxed);
+    decoded.store(10, Ordering::Relaxed);
+    collector.poll(&state).await;
+    decoded.store(20, Ordering::Relaxed);
+    collector.poll(&state).await;
+
+    let g = state.lock().unwrap();
+    let ttft = g.series.get("ttft_ms/mymodel").unwrap();
+    assert_eq!(ttft.len(), 2, "{:?}", ttft.values());
+    assert!(ttft.values().iter().all(|v| (25.0..5000.0).contains(v)));
+}
+
+// Builds that expose a cumulative time_to_first_token_seconds histogram (e.g.
+// deployment forks of llama.cpp) get exact server-side averages: only the
+// requests completed since the previous scrape are averaged.
+#[tokio::test]
+async fn llamacpp_server_ttft_histogram_average() {
+    use axum::routing::get;
+    use std::sync::Mutex;
+
+    let histogram = Arc::new(Mutex::new((1.0_f64, 2.0_f64)));
+    let metrics_hist = Arc::clone(&histogram);
+    let app = axum::Router::new()
+        .route(
+            "/health",
+            get(|| async { (axum::http::StatusCode::OK, r#"{"status":"ok"}"#) }),
+        )
+        .route(
+            "/props",
+            get(|| async { (axum::http::StatusCode::OK, r#"{"role":"instance"}"#) }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    r#"{"data":[{"id":"mymodel","object":"model"}]}"#,
+                )
+            }),
+        )
+        .route(
+            "/slots",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    r#"[{"id":0,"n_ctx":4096,"is_processing":false,"n_prompt_tokens":0}]"#,
+                )
+            }),
+        )
+        .route(
+            "/metrics",
+            get(move || {
+                let hist = Arc::clone(&metrics_hist);
+                async move {
+                    let (sum, count) = *hist.lock().unwrap();
+                    (
+                        axum::http::StatusCode::OK,
+                        format!(
+                            "# TYPE llamacpp:time_to_first_token_seconds histogram\n\
+                             llamacpp:time_to_first_token_seconds_sum {sum}\n\
+                             llamacpp:time_to_first_token_seconds_count {count}\n"
+                        ),
+                    )
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+    let collector = rustmetrics::llamacpp::collect::Collector::new(&base, None, 4, None);
+    let state = Arc::new(std::sync::Mutex::new(
+        rustmetrics::llamacpp::collect::State::new(base, 300.0, 0.1),
+    ));
+
+    // First scrape: lifetime average (1s / 2 requests) as initial estimate.
+    collector.poll(&state).await;
+    // Four more requests totalling 3s -> 750ms window average.
+    *histogram.lock().unwrap() = (4.0, 6.0);
+    collector.poll(&state).await;
+    // No new requests: no fresh sample.
+    collector.poll(&state).await;
+
+    let g = state.lock().unwrap();
+    assert_eq!(
+        g.series.get("ttft_ms/mymodel").unwrap().values(),
+        vec![500.0, 750.0]
+    );
+}

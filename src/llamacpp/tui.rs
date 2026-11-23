@@ -388,9 +388,10 @@ fn draw_kpis(f: &mut Frame, area: Rect, st: &State, p: &Palette) {
     let focus = st.focus_model().map(|m| m.name.clone()).unwrap_or_default();
     let cards = Layout::horizontal([
         Constraint::Length(model_column_width(area.width)),
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
     ])
     .spacing(1)
     .split(area);
@@ -416,6 +417,15 @@ fn draw_kpis(f: &mut Frame, area: Rect, st: &State, p: &Palette) {
     metric_card(
         f,
         cards[2],
+        st.series.get(&format!("ttft_ms/{focus}")),
+        "TTFT",
+        "ms",
+        p.red,
+        p,
+    );
+    metric_card(
+        f,
+        cards[3],
         st.series.get(&format!("cache_tokens/{focus}")),
         "KV CACHE",
         "tokens",
@@ -424,7 +434,7 @@ fn draw_kpis(f: &mut Frame, area: Rect, st: &State, p: &Palette) {
     );
     metric_card(
         f,
-        cards[3],
+        cards[4],
         st.series.get(&format!("ctx_pct/{focus}")),
         "CONTEXT",
         "%",
@@ -978,36 +988,63 @@ fn draw_charts(f: &mut Frame, area: Rect, st: &State, p: &Palette) {
         p,
     );
 
+    let draw_context = |f: &mut Frame, area: Rect| {
+        area_chart(
+            f,
+            area,
+            st.series.get(&format!("ctx_pct/{focus}")),
+            "context window",
+            "%",
+            ChartStyle {
+                accent: p.violet,
+                scale: ChartScale::Linear,
+            },
+            p,
+        );
+    };
+    let draw_ttft = |f: &mut Frame, area: Rect| {
+        area_chart(
+            f,
+            area,
+            st.series.get(&format!("ttft_ms/{focus}")),
+            &format!("first token / {focus}"),
+            "ms",
+            ChartStyle {
+                accent: p.red,
+                scale: ChartScale::Linear,
+            },
+            p,
+        );
+    };
+
     if show_prom {
-        let bottom = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
+        if areas[2].width >= 72 {
+            let bottom = Layout::horizontal([
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(50),
+            ])
             .spacing(1)
             .split(areas[2]);
-        area_chart(
-            f,
-            bottom[0],
-            st.series.get(&format!("ctx_pct/{focus}")),
-            "context window",
-            "%",
-            ChartStyle {
-                accent: p.violet,
-                scale: ChartScale::Linear,
-            },
-            p,
-        );
-        draw_prom_table(f, bottom[1], st, p);
+            draw_context(f, bottom[0]);
+            draw_ttft(f, bottom[1]);
+            draw_prom_table(f, bottom[2], st, p);
+        } else {
+            let bottom =
+                Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
+                    .spacing(1)
+                    .split(areas[2]);
+            draw_context(f, bottom[0]);
+            draw_prom_table(f, bottom[1], st, p);
+        }
+    } else if areas[2].width >= 48 {
+        let bottom = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .spacing(1)
+            .split(areas[2]);
+        draw_context(f, bottom[0]);
+        draw_ttft(f, bottom[1]);
     } else {
-        area_chart(
-            f,
-            areas[2],
-            st.series.get(&format!("ctx_pct/{focus}")),
-            "context window",
-            "%",
-            ChartStyle {
-                accent: p.violet,
-                scale: ChartScale::Linear,
-            },
-            p,
-        );
+        draw_context(f, areas[2]);
     }
 }
 
@@ -1455,6 +1492,7 @@ mod tests {
             let t = 1000.0 + i as f64;
             st.push("gen_tps/bonsai27", t, 100.0 + i as f64);
             st.push("prompt_tps/bonsai27", t, 6.9);
+            st.push("ttft_ms/bonsai27", t, 120.0 + i as f64 * 10.0);
             st.push("busy/bonsai27", t, 1.0);
             st.push("cache_tokens/bonsai27", t, 7.0);
             st.push("ctx_pct/bonsai27", t, 11.0 / 65536.0 * 100.0);
@@ -1497,9 +1535,11 @@ mod tests {
         assert!(screen.contains("1/1 busy"), "{screen}");
         assert!(screen.contains("DECODE"), "{screen}");
         assert!(screen.contains("PREFILL"), "{screen}");
+        assert!(screen.contains("TTFT"), "{screen}");
         assert!(screen.contains("KV CACHE"), "{screen}");
         assert!(screen.contains("CONTEXT"), "{screen}");
         assert!(screen.contains("decode / bonsai27"), "{screen}");
+        assert!(screen.contains("first token / bonsai27"), "{screen}");
         assert!(screen.contains("context window"), "{screen}");
         assert!(screen.contains("request activity"), "{screen}");
         assert!(screen.contains("no requests sent by monitor"), "{screen}");
@@ -1581,15 +1621,12 @@ mod tests {
         st.push("prom/llamacpp:requests_processing", 1000.0, 1.0);
         let with = render(&st);
         assert!(with.contains("prometheus"), "{with}");
-        assert!(with.contains("llamacpp:prompt_tokens_total"), "{with}");
+        assert!(with.contains("llamacpp:n_decode_total"), "{with}");
 
         st.show_metrics = false;
         let without = render(&st);
         assert!(!without.contains("m to hide"), "{without}");
-        assert!(
-            !without.contains("llamacpp:prompt_tokens_total"),
-            "{without}"
-        );
+        assert!(!without.contains("llamacpp:n_decode_total"), "{without}");
     }
 
     #[test]
@@ -1598,7 +1635,33 @@ mod tests {
         assert!(screen.contains("active model"), "{screen}");
         assert!(screen.contains("decode / bonsai27"), "{screen}");
         assert!(screen.contains("prefill / bonsai27"), "{screen}");
+        assert!(screen.contains("first token / bonsai27"), "{screen}");
         assert!(!screen.contains("busy slots"), "{screen}");
+    }
+
+    #[test]
+    fn ttft_chart_shares_bottom_row_with_prometheus() {
+        let mut st = sample_state();
+        st.metrics_supported = Some(true);
+        st.prom_discovered = 1;
+        st.push("prom/llamacpp:requests_processing", 1000.0, 1.0);
+        let screen = render(&st);
+        assert!(screen.contains("first token"), "{screen}");
+        assert!(screen.contains("prometheus"), "{screen}");
+        assert!(screen.contains("context window"), "{screen}");
+    }
+
+    #[test]
+    fn narrow_terminal_keeps_ttft_kpi_but_drops_ttft_chart() {
+        let mut st = sample_state();
+        st.metrics_supported = Some(true);
+        st.prom_discovered = 1;
+        st.push("prom/llamacpp:requests_processing", 1000.0, 1.0);
+        // Charts area is 55 cells wide here: the prometheus table keeps its
+        // space and only the TTFT KPI card remains.
+        let screen = render_at(&st, 92, 36);
+        assert!(screen.contains("TTFT"), "{screen}");
+        assert!(!screen.contains("first token"), "{screen}");
     }
 
     #[test]

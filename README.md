@@ -40,21 +40,26 @@ Runs a standalone, read-only TUI that observes a `llama-server` (single
 instance or router) and charts real requests, including inference started by
 other clients such as OpenCode:
 
-- **live KPI cards** — decode & prefill throughput, KV cache and context
-  usage, with trends, averages and peaks
+- **live KPI cards** — decode & prefill throughput, time to first token
+  (TTFT), KV cache and context usage, with trends, averages and peaks
 - **active model & slots panels** — load state, context size and HF repo from
   `/v1/models`, plus busy/idle slots, context meters and token counters from
   `/slots?model=...`
 - **filled history charts** — full-width decode and prefill throughput plus
-  context charts, with a logarithmic prefill scale for bursty workloads; a
-  compact Prometheus grid appears when `/metrics` is enabled
+  context and first-token (TTFT) charts, with a logarithmic prefill scale for
+  bursty workloads; a compact Prometheus grid appears when `/metrics` is
+  enabled
 
 The TUI **never sends inference or generation requests**. Live throughput comes
 from consecutive `/slots` counters measuring prompt and decoded token deltas
 over time. Prometheus provides an initial estimate and a fallback when slot
 deltas are unavailable; its throughput gauges are averages between scrapes and
-can remain zero during an active request. Only active or loaded models are
-selected automatically; `--model NAME` pins one explicitly.
+can remain zero during an active request. TTFT uses a server
+`llamacpp:time_to_first_token_seconds` histogram when one is exposed (upstream
+llama.cpp has none); otherwise it is estimated passively from slot task
+transitions at poll resolution — use `--interval 0.5` for finer estimates. Only
+active or loaded models are selected automatically; `--model NAME` pins one
+explicitly.
 
 | Flag | Default | Description |
 | --- | --- | --- |

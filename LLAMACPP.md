@@ -19,9 +19,9 @@ That's it. If the server is reachable you get a live dashboard:
 │ ◆ RUSTMETRICS / LLAMA.CPP                 ● LIVE  SESSION 0m06s            │
 │ URL http://localhost:2464 · router         10 models, 1 loaded             │
 ╰────────────────────────────────────────────────────────────────────────────╯
-╭ DECODE ────────────╮ ╭ PREFILL ──────────╮ ╭ KV CACHE ─────────╮ ╭ CONTEXT ─╮
-│ 103.9 tok/s      ↗ │ │ 79.1 tok/s      → │ │ 304.1k tokens   → │ │ 0.10 % │
-╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰──────────╯
+╭ DECODE ──────────╮ ╭ PREFILL ─────────╮ ╭ TTFT ────────────╮ ╭ KV CACHE ────────╮ ╭ CONTEXT ─╮
+│ 103.9 tok/s    ↗ │ │ 79.1 tok/s     → │ │ 812 ms         ↘ │ │ 304.1k tokens  → │ │ 0.10 % │
+╰──────────────────╯ ╰──────────────────╯ ╰──────────────────╯ ╰──────────────────╯ ╰──────────╯
 ╭ active model ─────╮ ╭ decode / bonsai27 ────────────────────────────────────╮
 │ ● bonsai27 LOADED │ │ 200.0 ··············································· │
 │ CTX 65.5k         │ │ 100.0 ▃▄▅▆▇███████████████████████████████████████████ │
@@ -60,15 +60,16 @@ Both server shapes are supported and auto-detected:
 
 ## What you see
 
-- **live KPI cards** — current decode, prefill, KV cache and context values,
-  with averages, peaks and trend arrows.
+- **live KPI cards** — current decode, prefill, TTFT, KV cache and context
+  values, with averages, peaks and trend arrows.
 - **active model panel** — the watched model's load state, context size, HF
   repository and runtime metadata. `tab` cycles only active/loaded models.
 - **slot activity panel** — busy/idle slots, per-slot context meters, token
   counts and KV cache hits.
 - **filled charts** — full-width decode and prefill throughput plus context
-  histories, with automatic scaling, clean axes and sample counts. Prefill uses
-  a logarithmic scale so smaller bursts remain visible alongside large spikes.
+  and first-token (TTFT) histories, with automatic scaling, clean axes and
+  sample counts. Prefill uses a logarithmic scale so smaller bursts remain
+  visible alongside large spikes.
 - **Prometheus grid** — when `/metrics` is enabled, llama.cpp's own series are
   listed first in a compact multi-column panel.
 - **request activity + footer** — real processing/deferred requests, decode
@@ -103,8 +104,20 @@ Both server shapes are supported and auto-detected:
    request measures client-observed **time to first token (TTFT)** from request
    start to the first non-empty content, reasoning, or tool-call delta. Role-only
    and other metadata chunks do not count. Total wall time and the final server
-   usage/timings are reported alongside it. Exact TTFT is not available from
-   passive `/slots` polling.
+   usage/timings are reported alongside it.
+4. **TTFT in the live TUI** — upstream llama.cpp exposes no TTFT series on
+   `/metrics` (its per-request `timings.prompt_ms` is only visible to the
+   client that sent the request). The monitor therefore:
+   - averages `llamacpp:time_to_first_token_seconds_sum`/`_count` deltas when a
+     build exposes that histogram (some deployment forks do; upstream does
+     not), which is exact for the requests completed between scrapes;
+   - otherwise estimates TTFT passively from `/slots` task transitions: the
+     first poll that sees a new `id_task` with zero decoded tokens starts the
+     clock, and the first poll that sees a decoded token stops it. The estimate
+     excludes queueing before the first observation and rounds to the poll
+     interval, so it is a lower bound with up to one interval of error — use
+     `--interval 0.5` for meaningful resolution. Requests that start and finish
+     between two polls are not observed.
 
 The TUI is strictly read-only: it sends **no chat, completion, generation, or
 model-loading requests**. It only polls `/health`, `/props`, `/v1/models`,
@@ -115,6 +128,7 @@ unloaded router models are hidden from automatic selection and `tab` navigation.
 
 ```sh
 # watch real OpenCode inference with half-second passive polling
+# (also gives the passive TTFT estimate ~0.5s resolution)
 rustmetrics llamacpp --url http://localhost:2464 --interval 0.5
 
 # the normal TUI is always passive; no inference requests are sent

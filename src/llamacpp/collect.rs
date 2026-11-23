@@ -4,6 +4,8 @@
 //! models with their load state, and `/slots` + `/metrics` are scoped to one
 //! model via `?model=`. Throughput comes from Prometheus gauges or passive
 //! `/slots` token-counter deltas; the TUI never sends generation requests.
+//! TTFT comes from a server `time_to_first_token_seconds` histogram when one
+//! is exposed (upstream has none), else from passive slot-task transitions.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -127,6 +129,17 @@ struct SlotProgress {
     decoded: u64,
 }
 
+/// First observation of a task that had not decoded any token yet. When a
+/// later poll sees its first decoded token, the elapsed time estimates TTFT.
+/// `/slots` carries no timestamps, so this is bounded by the poll interval:
+/// it excludes queueing before the first observation and rounds the first
+/// token's arrival up to the poll that saw it.
+#[derive(Debug, Clone, Copy)]
+struct FirstTokenBaseline {
+    task_id: i64,
+    first_seen: f64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct SlotRates {
     generation: Option<f64>,
@@ -186,6 +199,11 @@ pub struct State {
     pub started: Instant,
     cap: usize,
     slot_progress: HashMap<(String, u64), SlotProgress>,
+    ttft_baselines: HashMap<(String, u64), FirstTokenBaseline>,
+    /// Last `(model, sum, count)` of the server's TTFT histogram, when the
+    /// server exposes one. Used to average only the requests since the
+    /// previous scrape.
+    ttft_prom_prev: Option<(String, f64, f64)>,
 }
 
 impl State {
@@ -212,6 +230,8 @@ impl State {
             started: Instant::now(),
             cap,
             slot_progress: HashMap::new(),
+            ttft_baselines: HashMap::new(),
+            ttft_prom_prev: None,
         }
     }
 
@@ -496,6 +516,10 @@ impl Collector {
         };
         let prom_generation = prom_metric("llamacpp:predicted_tokens_seconds");
         let prom_prompt = prom_metric("llamacpp:prompt_tokens_seconds");
+        // Upstream llama.cpp has no TTFT series; some builds/forks expose a
+        // cumulative time_to_first_token_seconds histogram. Use it when present.
+        let prom_ttft_sum = prom_metric("llamacpp:time_to_first_token_seconds_sum");
+        let prom_ttft_count = prom_metric("llamacpp:time_to_first_token_seconds_count");
 
         // 4) commit
         let now = unix_now();
@@ -508,9 +532,22 @@ impl Collector {
                     derive_slot_rates(&g.slot_progress, model, slots, slots_sampled_at)
                 })
                 .unwrap_or_default();
+            let ttft_estimates = slots
+                .as_deref()
+                .zip(focus.as_deref())
+                .map(|(slots, model)| {
+                    derive_first_token_latencies(&g.ttft_baselines, model, slots, slots_sampled_at)
+                })
+                .unwrap_or_default();
             if let Some(model) = focus.as_deref() {
                 if let Some(slots) = slots.as_deref() {
                     update_slot_progress(&mut g.slot_progress, model, slots, slots_sampled_at);
+                    update_first_token_baselines(
+                        &mut g.ttft_baselines,
+                        model,
+                        slots,
+                        slots_sampled_at,
+                    );
                     let busy = slots.iter().filter(|s| s.processing).count() as f64;
                     let cache = slots.iter().map(|s| s.tokens_cache).sum::<u64>();
                     let used = slots.iter().map(|s| s.prompt_tokens).sum::<u64>();
@@ -538,6 +575,26 @@ impl Collector {
                 if let Some(value) = prompt {
                     g.push(&format!("prompt_tps/{model}"), now, value);
                 }
+                // TTFT: a server-reported histogram average is exact for the
+                // requests since the last scrape; passive slot-transition
+                // estimates are the fallback for servers without one.
+                let server_ttft = match (prom_ttft_sum, prom_ttft_count) {
+                    (Some(sum), Some(count)) => {
+                        prom_ttft_avg_ms(g.ttft_prom_prev.as_ref(), model, sum, count)
+                    }
+                    _ => None,
+                };
+                if let (Some(sum), Some(count)) = (prom_ttft_sum, prom_ttft_count) {
+                    g.ttft_prom_prev = Some((model.to_string(), sum, count));
+                }
+                match server_ttft {
+                    Some(ms) => g.push(&format!("ttft_ms/{model}"), now, ms),
+                    None => {
+                        for ms in ttft_estimates {
+                            g.push(&format!("ttft_ms/{model}"), now, ms);
+                        }
+                    }
+                }
             }
             if let Some(slots) = slots {
                 g.slots = slots;
@@ -546,10 +603,13 @@ impl Collector {
                 // The next successful response is a new baseline, not a rate
                 // averaged across a period with missing slot observations.
                 g.slot_progress.clear();
+                g.ttft_baselines.clear();
             }
         } else {
             g.slots.clear();
             g.slot_progress.clear();
+            g.ttft_baselines.clear();
+            g.ttft_prom_prev = None;
         }
         match prom {
             Some(Ok(series)) => {
@@ -856,6 +916,103 @@ fn update_slot_progress(
                 decoded: slot.decoded_tokens,
             },
         );
+    }
+}
+
+/// TTFT estimates (ms) for tasks whose first decoded token appeared in this
+/// poll. Only tasks first observed with zero decoded tokens qualify: a task
+/// already generating when first seen has no observable start. The estimate
+/// spans first observation -> first decoded token, so it is a lower bound on
+/// queue-inclusive TTFT with up to one poll interval of rounding.
+fn derive_first_token_latencies(
+    baselines: &HashMap<(String, u64), FirstTokenBaseline>,
+    model: &str,
+    slots: &[SlotInfo],
+    sampled_at: f64,
+) -> Vec<f64> {
+    let mut out = Vec::new();
+    for slot in slots {
+        let Some(task_id) = slot.task_id else {
+            continue;
+        };
+        if slot.decoded_tokens == 0 {
+            continue;
+        }
+        let key = (model.to_string(), slot.id);
+        let Some(baseline) = baselines.get(&key) else {
+            continue;
+        };
+        if baseline.task_id != task_id {
+            continue;
+        }
+        let elapsed = sampled_at - baseline.first_seen;
+        if elapsed > 0.0 {
+            out.push(elapsed * 1000.0);
+        }
+    }
+    out
+}
+
+fn update_first_token_baselines(
+    baselines: &mut HashMap<(String, u64), FirstTokenBaseline>,
+    model: &str,
+    slots: &[SlotInfo],
+    sampled_at: f64,
+) {
+    // Same focus discipline as slot rates: no cross-model or stale-slot data.
+    baselines
+        .retain(|(name, slot_id), _| name == model && slots.iter().any(|slot| slot.id == *slot_id));
+    for slot in slots {
+        let Some(task_id) = slot.task_id else {
+            baselines.remove(&(model.to_string(), slot.id));
+            continue;
+        };
+        let key = (model.to_string(), slot.id);
+        match baselines.get(&key) {
+            // Consumed by derive_first_token_latencies, or the task changed.
+            Some(baseline) if baseline.task_id == task_id && slot.decoded_tokens > 0 => {
+                baselines.remove(&key);
+            }
+            Some(baseline) if baseline.task_id == task_id => {}
+            _ => {
+                if slot.decoded_tokens == 0 {
+                    baselines.insert(
+                        key,
+                        FirstTokenBaseline {
+                            task_id,
+                            first_seen: sampled_at,
+                        },
+                    );
+                } else {
+                    // First sight of an already-generating task: no start point.
+                    baselines.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Average TTFT (ms) of the requests completed since the previous scrape of a
+/// cumulative `time_to_first_token_seconds` histogram. The first scrape (or a
+/// counter reset / model switch) falls back to the reported lifetime average
+/// as an initial estimate, mirroring the Prometheus throughput fallback.
+fn prom_ttft_avg_ms(
+    prev: Option<&(String, f64, f64)>,
+    model: &str,
+    sum: f64,
+    count: f64,
+) -> Option<f64> {
+    if count <= 0.0 || sum < 0.0 || !sum.is_finite() || !count.is_finite() {
+        return None;
+    }
+    match prev {
+        Some((prev_model, prev_sum, prev_count))
+            if prev_model == model && *prev_count <= count && *prev_sum <= sum =>
+        {
+            let d_count = count - prev_count;
+            (d_count > 0.0).then(|| (sum - prev_sum) / d_count * 1000.0)
+        }
+        _ => Some(sum / count * 1000.0),
     }
 }
 
@@ -1364,6 +1521,96 @@ mod tests {
         let changed = derive_slot_rates(&previous, "model", &[next_task], 106.0);
         assert_eq!(changed.prompt, None);
         assert_eq!(changed.generation, None);
+    }
+
+    #[test]
+    fn derives_ttft_from_task_first_token_transition() {
+        let slot = |task_id, decoded| SlotInfo {
+            id: 0,
+            task_id: Some(task_id),
+            processing: true,
+            n_ctx: 4096,
+            prompt_tokens: 100,
+            tokens_processed: 100,
+            decoded_tokens: decoded,
+            tokens_cache: 0,
+            temperature: None,
+        };
+        let mut baselines = HashMap::new();
+
+        // First sight of task 7 before any decoded token: baseline only.
+        update_first_token_baselines(&mut baselines, "model", &[slot(7, 0)], 100.0);
+        assert!(derive_first_token_latencies(&baselines, "model", &[slot(7, 0)], 100.5).is_empty());
+
+        // Still prefilling two polls later: the baseline must survive.
+        update_first_token_baselines(&mut baselines, "model", &[slot(7, 0)], 100.5);
+        update_first_token_baselines(&mut baselines, "model", &[slot(7, 0)], 101.0);
+        assert!(derive_first_token_latencies(&baselines, "model", &[slot(7, 0)], 101.0).is_empty());
+
+        // First decoded token at 101.5 -> ~1500ms since first observation.
+        let estimates = derive_first_token_latencies(&baselines, "model", &[slot(7, 3)], 101.5);
+        assert_eq!(estimates.len(), 1);
+        assert!((estimates[0] - 1500.0).abs() < 1e-6);
+        update_first_token_baselines(&mut baselines, "model", &[slot(7, 3)], 101.5);
+        // Consumed: further decoding of the same task adds no sample.
+        assert!(derive_first_token_latencies(&baselines, "model", &[slot(7, 9)], 102.0).is_empty());
+
+        // A new task starts a fresh baseline; a task first seen already
+        // generating has no observable start and never produces a sample.
+        update_first_token_baselines(&mut baselines, "model", &[slot(8, 0)], 102.0);
+        update_first_token_baselines(&mut baselines, "model", &[slot(9, 40)], 102.5);
+        let estimates = derive_first_token_latencies(&baselines, "model", &[slot(9, 41)], 103.0);
+        assert!(estimates.is_empty());
+    }
+
+    #[test]
+    fn ttft_baselines_follow_focus_and_slot_presence() {
+        let slot = |id, task_id| SlotInfo {
+            id,
+            task_id: Some(task_id),
+            processing: true,
+            n_ctx: 4096,
+            prompt_tokens: 10,
+            tokens_processed: 0,
+            decoded_tokens: 0,
+            tokens_cache: 0,
+            temperature: None,
+        };
+        let mut baselines = HashMap::new();
+        update_first_token_baselines(&mut baselines, "a", &[slot(0, 1), slot(1, 2)], 100.0);
+        assert_eq!(baselines.len(), 2);
+
+        // Switching focus drops the other model's baselines; a vanished slot
+        // is dropped too, so its id cannot pair with an unrelated future task.
+        update_first_token_baselines(&mut baselines, "b", &[slot(0, 3)], 101.0);
+        assert_eq!(baselines.len(), 1);
+        assert!(baselines.contains_key(&("b".to_string(), 0)));
+
+        // A slot without a task id holds no baseline.
+        let mut idle = slot(0, 3);
+        idle.task_id = None;
+        update_first_token_baselines(&mut baselines, "b", &[idle], 102.0);
+        assert!(baselines.is_empty());
+    }
+
+    #[test]
+    fn prom_ttft_averages_histogram_deltas_and_handles_resets() {
+        // First scrape: lifetime average as the initial estimate.
+        assert_eq!(prom_ttft_avg_ms(None, "m", 1.0, 2.0), Some(500.0));
+        // Four new requests totalling 3s -> 750ms average for the window.
+        let prev = ("m".to_string(), 1.0, 2.0);
+        assert_eq!(prom_ttft_avg_ms(Some(&prev), "m", 4.0, 6.0), Some(750.0));
+        // No new requests: no fresh sample.
+        assert_eq!(prom_ttft_avg_ms(Some(&prev), "m", 1.0, 2.0), None);
+        // Counter reset or model switch: fall back to the reported average.
+        assert_eq!(prom_ttft_avg_ms(Some(&prev), "m", 0.5, 1.0), Some(500.0));
+        assert_eq!(
+            prom_ttft_avg_ms(Some(&prev), "other", 4.0, 6.0),
+            Some(4000.0 / 6.0)
+        );
+        // Empty or invalid histograms produce nothing.
+        assert_eq!(prom_ttft_avg_ms(None, "m", 0.0, 0.0), None);
+        assert_eq!(prom_ttft_avg_ms(None, "m", f64::NAN, 2.0), None);
     }
 
     #[test]
